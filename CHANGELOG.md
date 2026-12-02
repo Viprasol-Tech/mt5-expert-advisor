@@ -26,15 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A bar was marked done before its reads and orders succeeded.** A bar is now marked done only
   once the indicator data it needs is ready. A close or entry the server rejected *without
   executing it* (requote, reject, price changed/off, invalid price) is retried on the next ticks,
-  up to 3 times. A result that may have executed (timeout, lost connection) is never resent, a
-  retried close is dropped once the position is gone (it never becomes a reversal), and a retried
-  entry is dropped once a position exists or its bar has passed.
+  up to 3 times (a partly filled close retries the rest). A result that may have executed
+  (timeout, lost connection) is never resent and is logged, a retried close is dropped once the
+  position is gone (it never becomes a reversal), and a retried entry is dropped once a position
+  exists, its bar has passed, or the session or spread gate no longer passes.
 - **SL/TP ignored the broker's stops and freeze levels.** Entry stops and targets are kept at
   least the stops level from the price, trailing modifies stay outside it, no modify is sent
   inside the freeze level, and a rejected modify (or outside-session close) pauses for 60 seconds
   instead of repeating on every tick.
 - **The daily trade cap reset on every restart.** The count is rebuilt from today's deal history
-  (distinct positions opened with this symbol and magic number) at start-up, at the day change
+  (distinct entry orders with this symbol and magic number) at start-up, at the day change
   and at every cap check, so a restart, re-attach or late history sync does not allow extra trades.
 - **Sell-side break-even could be replaced by a looser trail** when the position had no stop.
 

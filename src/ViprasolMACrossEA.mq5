@@ -175,6 +175,8 @@ int OnInit()
    g_lastBar = 0;
    g_pending = PENDING_NONE;
    g_tradeDay = 0;
+   g_modifyPauseUntil = 0;
+   g_closePauseUntil  = 0;
    RefreshTradesToday();
    if(ShowDashboard) DrawDashboard();
    return(INIT_SUCCEEDED);
@@ -233,9 +235,10 @@ datetime TodayStart()
   }
 
 //+------------------------------------------------------------------+
-//| Count the positions this EA opened today on this symbol from the |
-//| deal history (distinct position IDs, so partial fills count once,|
-//| and an order that executed despite an error reply is counted).   |
+//| Count the entry orders this EA filled today on this symbol from  |
+//| the deal history (distinct orders: partial fills count once, a   |
+//| netting account's add-ons each count, and an order that executed |
+//| despite an error reply is counted).                              |
 //| Recounted at every cap check, so a restart, re-attach or history |
 //| that synced late cannot reset the daily cap. False = no history. |
 //+------------------------------------------------------------------+
@@ -253,7 +256,7 @@ bool RefreshTradesToday()
          HistoryDealGetInteger(deal, DEAL_MAGIC) != (long)MagicNumber ||
          HistoryDealGetInteger(deal, DEAL_ENTRY) != DEAL_ENTRY_IN)
          continue;
-      long id = HistoryDealGetInteger(deal, DEAL_POSITION_ID);
+      long id = HistoryDealGetInteger(deal, DEAL_ORDER);
       bool seen = false;
       for(int k = ArraySize(ids) - 1; k >= 0 && !seen; k--)
          seen = (ids[k] == id);
@@ -605,24 +608,29 @@ bool OpenTrade(const bool wantLong, const double atrCur)
 //| once the position is gone (it never turns into a reversal) and  |
 //| an entry once a position exists or its signal bar has passed. A  |
 //| rejection is retried on later ticks only if the server did not   |
-//| execute it, up to MAX_SEND_ATTEMPTS.                             |
+//| execute it, up to MAX_SEND_ATTEMPTS; an entry retry also needs   |
+//| the session and spread gates to still pass. A partly filled      |
+//| close keeps retrying the rest. Returns true if a request was sent|
 //+------------------------------------------------------------------+
-void TryPending(const double atrCur, const datetime curBar)
+bool TryPending(const double atrCur, const datetime curBar)
   {
    if(g_pending == PENDING_NONE)
-      return;
+      return(false);
    ulong ticket  = MyPositionTicket();
    bool  isClose = (g_pending == PENDING_CLOSE);
-   if(isClose ? ticket == 0 : (ticket != 0 || curBar != g_pendingBar))
+   bool  moot    = isClose ? ticket == 0
+                           : (ticket != 0 || curBar != g_pendingBar || !InSession() ||
+                              (UseSpreadFilter && SpreadPoints() > MaxSpreadPts));
+   if(moot)
      {
       g_pending = PENDING_NONE;
-      return;
+      return(false);
      }
 
    bool done;
    if(isClose)
      {
-      done = trade.PositionClose(ticket) && TradeDone();
+      done = trade.PositionClose(ticket) && trade.ResultRetcode() == TRADE_RETCODE_DONE;
       if(done) g_lastStatus = "Closed (opposite cross)";
      }
    else
@@ -630,15 +638,21 @@ void TryPending(const double atrCur, const datetime curBar)
    if(done)
      {
       g_pending = PENDING_NONE;
-      return;
+      return(true);
      }
 
    g_pendingTries++;
-   bool retry = SafeToResend() && g_pendingTries < MAX_SEND_ATTEMPTS;
+   bool partial = isClose && trade.ResultRetcode() == TRADE_RETCODE_DONE_PARTIAL;
+   bool retry   = (partial || SafeToResend()) && g_pendingTries < MAX_SEND_ATTEMPTS;
    g_lastStatus = StringFormat("%s failed (%u)%s", (isClose ? "Close" : "Order"), trade.ResultRetcode(),
                                (retry ? ", retrying" : ""));
    if(!retry)
+     {
+      PrintFormat("%s not retried (result %u %s): check the position and the trade log", (isClose ? "Close" : "Order"),
+                  trade.ResultRetcode(), trade.ResultRetcodeDescription());
       g_pending = PENDING_NONE;
+     }
+   return(true);
   }
 
 //+------------------------------------------------------------------+
@@ -759,11 +773,12 @@ void OnTick()
    datetime curBar = (datetime)SeriesInfoInteger(_Symbol, SignalTF, SERIES_LASTBAR_DATE);
    if(curBar != 0)
      {
-      if(atrOk)
-         TryPending(atrCur, curBar);
+      // A tick that just sent a retry leaves the new-bar decision for the next tick, so it
+      // reads the position list after that request, never in the same instant.
+      bool sentRetry = atrOk && TryPending(atrCur, curBar);
       if(g_lastBar == 0)
          g_lastBar = curBar;
-      else if(curBar != g_lastBar && atrOk && ProcessSignalBar(atrCur, curBar))
+      else if(!sentRetry && curBar != g_lastBar && atrOk && ProcessSignalBar(atrCur, curBar))
          g_lastBar = curBar;
      }
 
