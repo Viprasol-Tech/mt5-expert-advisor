@@ -13,28 +13,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pair compared the last closed bar with the live one. It now copies shifts 1 and 2 only, so
   signals really are evaluated on two closed bars.
 - **Attach tick traded mid-bar.** The bar clock started at 0, so the first tick after attaching
-  looked like a new bar. It is now seeded in `OnInit` and the first evaluation waits for the next
-  bar to open.
+  looked like a new bar. The first tick now only seeds the clock, and the first evaluation waits
+  for the next bar to open.
 - **Risk sizing rounded up to the broker's minimum lot.** On a small account or a wide ATR stop
   that risked a multiple of `RiskPercent`. Lots are now rounded down to the step and a lot below
-  the minimum skips the trade (logged) instead.
+  the minimum skips the trade (logged). The lot is also sized on the stop distance plus the
+  spread, since a buy fills at the ask but its stop triggers on the bid.
 - **Another trade on the symbol could hide the EA's position.** On hedging accounts
   `PositionSelect(_Symbol)` picks the lowest ticket, so a manual or other-EA trade stopped the
   trailing, the opposite-cross exit and the one-position limit. Positions are now found by ticket,
   matching symbol and magic number, and closed and modified by ticket.
-- **A bar was marked done before its reads and orders succeeded.** A failed indicator read, or a
-  close or order the server did not execute, now retries on the next tick (orders and closes up
-  to 3 times per bar) instead of losing that bar's entry or exit.
+- **A bar was marked done before its reads and orders succeeded.** A bar is now marked done only
+  once the indicator data it needs is ready. A close or entry the server rejected *without
+  executing it* (requote, reject, price changed/off, invalid price) is retried on the next ticks,
+  up to 3 times. A result that may have executed (timeout, lost connection) is never resent, a
+  retried close is dropped once the position is gone (it never becomes a reversal), and a retried
+  entry is dropped once a position exists or its bar has passed.
 - **SL/TP ignored the broker's stops and freeze levels.** Entry stops and targets are kept at
-  least the stops level from the price (the lot is sized on the stop actually sent), trailing
-  modifies stay outside it, no modify is sent inside the freeze level, and a rejected modify
-  pauses retries for 60 seconds instead of repeating on every tick.
-- **The daily trade cap reset on every restart.** The count is now rebuilt from today's deal
-  history (entries with this symbol and magic number), so a restart, VPS reboot or re-attach
-  does not allow extra trades.
+  least the stops level from the price, trailing modifies stay outside it, no modify is sent
+  inside the freeze level, and a rejected modify (or outside-session close) pauses for 60 seconds
+  instead of repeating on every tick.
+- **The daily trade cap reset on every restart.** The count is rebuilt from today's deal history
+  (distinct positions opened with this symbol and magic number) at start-up, at the day change
+  and at every cap check, so a restart, re-attach or late history sync does not allow extra trades.
+- **Sell-side break-even could be replaced by a looser trail** when the position had no stop.
 
 ### Changed
-- `SL_ATR` and `TP_ATR` must be positive (checked in `OnInit`).
+- `SL_ATR` and `TP_ATR` must be positive, and in fixed-lot mode `FixedLot` must be at least the
+  broker's minimum lot (checked in `OnInit`).
+- A failed ADX/RSI read now waits for data instead of blocking that bar's entry.
 
 ## [0.2.0] - 2025-06-06
 
