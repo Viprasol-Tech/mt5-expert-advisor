@@ -130,7 +130,7 @@
 
 **Which symbols/timeframes?** Any. Defaults suit liquid FX majors on M15–H1, but tune ATR multiples and filters per instrument.
 
-**Risk-percent gives lot 0?** The broker's min lot is larger than your risk budget for that stop distance — lower the stop, raise risk, or switch to fixed-lot mode.
+**Risk-percent gives lot 0?** The broker's min lot is larger than your risk budget for that stop distance — lower the stop, raise risk, or switch to fixed-lot mode. The EA never rounds a lot *up* to the broker minimum, because that would risk more than `RiskPercent`; it skips the trade and logs why.
 
 **Why didn't it enter on a cross?** Check the dashboard "Status" line — it reports the exact blocking gate (session, daily cap, spread, ADX, or RSI).
 

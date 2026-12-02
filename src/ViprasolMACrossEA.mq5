@@ -94,8 +94,14 @@ int     atrHandle  = INVALID_HANDLE;
 int     adxHandle  = INVALID_HANDLE;
 int     rsiHandle  = INVALID_HANDLE;
 
-datetime g_tradeDay   = 0;     // day boundary for the per-day counter
+#define MAX_SEND_ATTEMPTS   3    // tries per signal bar for a rejected close or order
+#define MODIFY_BACKOFF_SEC  60   // pause SL modifies this long after the server rejects one
+
+datetime g_tradeDay   = 0;     // day boundary for the per-day counter (0 = history not loaded yet)
 int      g_tradesToday= 0;     // trades opened during g_tradeDay
+datetime g_lastBar    = 0;     // open time of the last fully handled signal bar, seeded in OnInit
+int      g_sendFailures = 0;   // rejected closes/orders on the bar being handled
+datetime g_modifyPauseUntil = 0; // no SL modify before this time (back-off after a rejection)
 string   g_panelPrefix= "VIPRASOL_EA_";
 string   g_lastStatus = "Initialising";
 
@@ -117,6 +123,11 @@ int OnInit()
    if(MMMode == MM_RISK_PCT && RiskPercent <= 0.0)
      {
       Print("RiskPercent must be positive in risk-percent mode");
+      return(INIT_PARAMETERS_INCORRECT);
+     }
+   if(SL_ATR <= 0.0 || TP_ATR <= 0.0)
+     {
+      Print("SL_ATR and TP_ATR must be positive");
       return(INIT_PARAMETERS_INCORRECT);
      }
 
@@ -147,6 +158,8 @@ int OnInit()
    trade.SetTypeFillingBySymbol(_Symbol);
 
    ResetDayCounterIfNeeded();
+   // Seed the bar clock without trading, so the attach tick is never evaluated mid-bar
+   g_lastBar = (datetime)SeriesInfoInteger(_Symbol, SignalTF, SERIES_LASTBAR_DATE);
    if(ShowDashboard) DrawDashboard();
    return(INIT_SUCCEEDED);
   }
@@ -166,15 +179,17 @@ void OnDeinit(const int reason)
 
 //+------------------------------------------------------------------+
 //| Read the most recent two closed values of an indicator buffer    |
+//| CopyBuffer fills a non-series array oldest-first, so copying     |
+//| shifts 1..2 gives buf[0] = shift 2 and buf[1] = shift 1. (The    |
+//| old 0..2 copy made "prev" the still-forming bar.)                |
 //+------------------------------------------------------------------+
 bool ReadBuf(const int handle, const int bufIndex, double &cur, double &prev)
   {
    double buf[];
-   if(CopyBuffer(handle, bufIndex, 0, 3, buf) < 3)
+   if(CopyBuffer(handle, bufIndex, 1, 2, buf) < 2)
       return(false);
-   // buf[0] = current forming bar; use closed bars [1] and [2]
-   cur  = buf[1];
-   prev = buf[2];
+   cur  = buf[1];   // shift 1: last closed bar
+   prev = buf[0];   // shift 2: the closed bar before it
    return(true);
   }
 
@@ -191,7 +206,9 @@ bool ReadVal(const int handle, const int bufIndex, double &val)
   }
 
 //+------------------------------------------------------------------+
-//| Reset the per-day trade counter when the server day changes      |
+//| Reset the per-day trade counter when the server day changes.     |
+//| The count is rebuilt from today's deal history, so a terminal    |
+//| restart, VPS reboot or re-attach does not reset the daily cap.   |
 //+------------------------------------------------------------------+
 void ResetDayCounterIfNeeded()
   {
@@ -199,11 +216,23 @@ void ResetDayCounterIfNeeded()
    TimeToStruct(TimeCurrent(), dt);
    dt.hour = 0; dt.min = 0; dt.sec = 0;
    datetime dayStart = StructToTime(dt);
-   if(dayStart != g_tradeDay)
+   if(dayStart == g_tradeDay)
+      return;
+   if(!HistorySelect(dayStart, dayStart + 86400))
+      return;   // retry on the next tick (with a daily cap, entries wait for the count)
+
+   int entries = 0;
+   for(int i = HistoryDealsTotal() - 1; i >= 0; i--)
      {
-      g_tradeDay    = dayStart;
-      g_tradesToday = 0;
+      ulong deal = HistoryDealGetTicket(i);
+      if(deal != 0 &&
+         HistoryDealGetString(deal, DEAL_SYMBOL) == _Symbol &&
+         HistoryDealGetInteger(deal, DEAL_MAGIC) == (long)MagicNumber &&
+         HistoryDealGetInteger(deal, DEAL_ENTRY) == DEAL_ENTRY_IN)
+         entries++;
      }
+   g_tradeDay    = dayStart;
+   g_tradesToday = entries;
   }
 
 //+------------------------------------------------------------------+
@@ -247,16 +276,24 @@ bool InSession()
 
 //+------------------------------------------------------------------+
 //| Position sizing                                                  |
+//| Rounds DOWN to the lot step and caps it. Never rounds UP to the  |
+//| broker minimum: that would risk a multiple of RiskPercent, so a  |
+//| lot below the minimum returns 0 and the trade is skipped.        |
 //+------------------------------------------------------------------+
-double NormalizeVolume(double lots)
+double NormalizeVolume(const double requested)
   {
    double minLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
    double maxLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
    double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
-   if(lotStep > 0.0) lots = MathFloor(lots / lotStep) * lotStep;
+   double lots = MathMin(requested, maxLot);
    if(MaxLotCap > 0.0) lots = MathMin(lots, MaxLotCap);
-   lots = MathMax(minLot, MathMin(maxLot, lots));
-   return(lots);
+   if(lotStep > 0.0) lots = MathFloor(lots / lotStep + 1e-9) * lotStep;   // 1e-9: 0.03/0.01 is 2.999...
+   if(lots < minLot - 1e-9)
+     {
+      PrintFormat("Lot %.4f is below the broker minimum %.2f: trade skipped", requested, minLot);
+      return(0.0);
+     }
+   return(NormalizeDouble(lots, 8));
   }
 
 double LotForRisk(const double stopDistancePrice)
@@ -283,12 +320,44 @@ double ComputeLots(const double stopDistancePrice)
   }
 
 //+------------------------------------------------------------------+
-//| Whether we already hold a position for this EA on this symbol     |
+//| Ticket of this EA's position on this symbol (0 if none), left    |
+//| selected. Matches symbol AND magic by ticket: on hedging accounts|
+//| PositionSelect(_Symbol) picks the lowest ticket, which can be a  |
+//| manual or another EA's trade and hide this EA's own position.    |
 //+------------------------------------------------------------------+
+ulong MyPositionTicket()
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);   // also selects the position
+      if(ticket != 0 &&
+         PositionGetString(POSITION_SYMBOL) == _Symbol &&
+         PositionGetInteger(POSITION_MAGIC) == (long)MagicNumber)
+         return(ticket);
+     }
+   return(0);
+  }
+
 bool HasOpenPosition()
   {
-   if(!PositionSelect(_Symbol)) return(false);
-   return(PositionGetInteger(POSITION_MAGIC) == (long)MagicNumber);
+   return(MyPositionTicket() != 0);
+  }
+
+//+------------------------------------------------------------------+
+//| True when the last CTrade request was executed by the server     |
+//+------------------------------------------------------------------+
+bool TradeDone()
+  {
+   uint rc = trade.ResultRetcode();
+   return(rc == TRADE_RETCODE_DONE || rc == TRADE_RETCODE_DONE_PARTIAL || rc == TRADE_RETCODE_PLACED);
+  }
+
+//+------------------------------------------------------------------+
+//| Minimum SL/TP distance from the price: broker stops level + 1 pt |
+//+------------------------------------------------------------------+
+double StopsDistance()
+  {
+   return((SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) + 1) * _Point);
   }
 
 //+------------------------------------------------------------------+
@@ -326,18 +395,36 @@ bool FiltersAllowEntry(const bool wantLong, string &reason)
   }
 
 //+------------------------------------------------------------------+
-//| Break-even and trailing-stop management on the open position     |
+//| Send an SL modify; after a rejection, pause modifies for a while |
+//| instead of re-sending the same request on every tick.            |
+//+------------------------------------------------------------------+
+void ModifyStop(const ulong ticket, const double sl, const double tp)
+  {
+   if(trade.PositionModify(ticket, sl, tp) && TradeDone())
+      return;
+   g_modifyPauseUntil = TimeCurrent() + MODIFY_BACKOFF_SEC;
+   PrintFormat("SL modify to %s rejected (%u %s): next try in %d s", DoubleToString(sl, _Digits),
+               trade.ResultRetcode(), trade.ResultRetcodeDescription(), MODIFY_BACKOFF_SEC);
+  }
+
+//+------------------------------------------------------------------+
+//| Break-even and trailing-stop management on the open position.    |
+//| The new SL keeps the broker's stops level from the price, and no |
+//| modify is sent while the SL or TP is inside the freeze level.    |
 //+------------------------------------------------------------------+
 void ManageOpenPosition(const double atrCur)
   {
-   if(!posinfo.Select(_Symbol)) return;
-   if(posinfo.Magic() != (long)MagicNumber) return;
+   if(TimeCurrent() < g_modifyPauseUntil) return;
+   ulong ticket = MyPositionTicket();
+   if(ticket == 0 || !posinfo.SelectByTicket(ticket)) return;
 
    long   type     = posinfo.PositionType();
    double openPx   = posinfo.PriceOpen();
    double curSL    = posinfo.StopLoss();
    double curTP    = posinfo.TakeProfit();
    double step     = Trail_StepPts * _Point;
+   double minDist  = StopsDistance();
+   double freeze   = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL) * _Point;
 
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
@@ -358,9 +445,11 @@ void ManageOpenPosition(const double atrCur)
          double trailSL = NormalizeDouble(bid - Trail_ATR * atrCur, _Digits);
          if(trailSL > newSL) newSL = trailSL;
         }
-      // Never move SL above current price; only ratchet upward by >= step
-      if(newSL > 0.0 && newSL < bid && (curSL == 0.0 || newSL - curSL >= step))
-         trade.PositionModify(_Symbol, newSL, curTP);
+      // Keep the stops level below the bid; only ratchet upward by >= step
+      newSL = MathMin(newSL, NormalizeDouble(bid - minDist, _Digits));
+      bool frozen = (curSL > 0.0 && bid - curSL <= freeze) || (curTP > 0.0 && curTP - bid <= freeze);
+      if(!frozen && newSL > 0.0 && (curSL == 0.0 || newSL - curSL >= step))
+         ModifyStop(ticket, newSL, curTP);
      }
    else if(type == POSITION_TYPE_SELL)
      {
@@ -375,8 +464,11 @@ void ManageOpenPosition(const double atrCur)
          double trailSL = NormalizeDouble(ask + Trail_ATR * atrCur, _Digits);
          if(curSL == 0.0 || trailSL < newSL) newSL = trailSL;
         }
-      if(newSL > 0.0 && newSL > ask && (curSL == 0.0 || curSL - newSL >= step))
-         trade.PositionModify(_Symbol, newSL, curTP);
+      // Keep the stops level above the ask; only ratchet downward by >= step
+      if(newSL > 0.0) newSL = MathMax(newSL, NormalizeDouble(ask + minDist, _Digits));
+      bool frozen = (curSL > 0.0 && curSL - ask <= freeze) || (curTP > 0.0 && ask - curTP <= freeze);
+      if(!frozen && newSL > 0.0 && (curSL == 0.0 || curSL - newSL >= step))
+         ModifyStop(ticket, newSL, curTP);
      }
   }
 
@@ -427,6 +519,112 @@ void DrawDashboard()
   }
 
 //+------------------------------------------------------------------+
+//| A close or order the server did not execute: retry on the next   |
+//| tick, but give the bar up after MAX_SEND_ATTEMPTS so a rejecting |
+//| server is not hammered on every tick.                            |
+//+------------------------------------------------------------------+
+bool SendFailed(const string what)
+  {
+   g_sendFailures++;
+   g_lastStatus = StringFormat("%s failed (%u), try %d/%d", what, trade.ResultRetcode(),
+                               g_sendFailures, MAX_SEND_ATTEMPTS);
+   return(g_sendFailures >= MAX_SEND_ATTEMPTS);
+  }
+
+//+------------------------------------------------------------------+
+//| Send the entry. SL/TP keep the broker's stops level and the lot  |
+//| is sized on the stop actually sent. False = retry next tick.     |
+//+------------------------------------------------------------------+
+bool OpenTrade(const bool wantLong, const double atrCur)
+  {
+   double ask     = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid     = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double minDist = StopsDistance();
+   double slDist  = MathMax(SL_ATR * atrCur, minDist);
+   double tpDist  = MathMax(TP_ATR * atrCur, minDist);
+   double lots    = ComputeLots(slDist);
+   if(lots <= 0.0)
+     {
+      g_lastStatus = "Skipped: lot size 0 (see Experts log)";
+      return(true);
+     }
+
+   bool sent;
+   if(wantLong)
+      sent = trade.Buy(lots, _Symbol, ask, NormalizeDouble(bid - slDist, _Digits),
+                       NormalizeDouble(bid + tpDist, _Digits), "Viprasol MA cross long");
+   else
+      sent = trade.Sell(lots, _Symbol, bid, NormalizeDouble(ask + slDist, _Digits),
+                        NormalizeDouble(ask - tpDist, _Digits), "Viprasol MA cross short");
+   if(!(sent && TradeDone()))
+      return(SendFailed("Order"));
+
+   g_tradesToday++;
+   g_lastStatus = StringFormat("Opened %s %.2f lots", (wantLong ? "LONG" : "SHORT"), lots);
+   return(true);
+  }
+
+//+------------------------------------------------------------------+
+//| Decide on the latest closed bar. Returns true when the bar is    |
+//| done, false to retry on the next tick (indicator data not ready, |
+//| or a close/order the server did not execute).                    |
+//+------------------------------------------------------------------+
+bool ProcessSignalBar(const double atrCur)
+  {
+   double fastCur, fastPrev, slowCur, slowPrev, adx, rsi;
+   if(!ReadBuf(fastHandle, 0, fastCur, fastPrev) || !ReadBuf(slowHandle, 0, slowCur, slowPrev) ||
+      (UseADXFilter && !ReadVal(adxHandle, 0, adx)) || (UseRSIFilter && !ReadVal(rsiHandle, 0, rsi)))
+     {
+      g_lastStatus = "Waiting for indicator data";
+      return(false);
+     }
+
+   bool crossUp   = (fastPrev <= slowPrev) && (fastCur > slowCur);
+   bool crossDown = (fastPrev >= slowPrev) && (fastCur < slowCur);
+
+   ulong ticket = MyPositionTicket();
+   if(ticket != 0)
+     {
+      long type = PositionGetInteger(POSITION_TYPE);
+      if(ExitOnOppositeCross &&
+         ((type == POSITION_TYPE_BUY && crossDown) || (type == POSITION_TYPE_SELL && crossUp)))
+        {
+         if(!(trade.PositionClose(ticket) && TradeDone()))
+            return(SendFailed("Close"));
+         g_lastStatus = "Closed (opposite cross)";
+        }
+      return(true);
+     }
+
+   if(!crossUp && !crossDown)
+     {
+      g_lastStatus = "No signal";
+      return(true);
+     }
+   if(!InSession())
+     {
+      g_lastStatus = "Signal blocked: session";
+      return(true);
+     }
+   // g_tradeDay == 0: today's deal history has not loaded yet, so the count is unknown
+   if(MaxTradesPerDay > 0 && (g_tradeDay == 0 || g_tradesToday >= MaxTradesPerDay))
+     {
+      g_lastStatus = (g_tradeDay == 0) ? "Signal blocked: deal history not loaded"
+                                       : "Signal blocked: daily cap";
+      return(true);
+     }
+
+   bool wantLong = crossUp;
+   string reason;
+   if(!FiltersAllowEntry(wantLong, reason))
+     {
+      g_lastStatus = "Blocked: " + reason;
+      return(true);
+     }
+   return(OpenTrade(wantLong, atrCur));
+  }
+
+//+------------------------------------------------------------------+
 //| Expert tick                                                      |
 //+------------------------------------------------------------------+
 void OnTick()
@@ -437,120 +635,31 @@ void OnTick()
    bool atrOk = ReadVal(atrHandle, 0, atrCur);
 
    // Trailing / break-even run on every tick for responsiveness
-   if(atrOk && HasOpenPosition())
+   if(atrOk)
       ManageOpenPosition(atrCur);
 
    // Close positions outside the session window if requested
-   if(CloseOutsideSession && HasOpenPosition() && !InSession())
+   ulong ticket = MyPositionTicket();
+   if(CloseOutsideSession && ticket != 0 && !InSession())
      {
-      trade.PositionClose(_Symbol);
-      g_lastStatus = "Closed (outside session)";
+      if(trade.PositionClose(ticket) && TradeDone())
+         g_lastStatus = "Closed (outside session)";
+      else
+         g_lastStatus = StringFormat("Close failed (%u)", trade.ResultRetcode());
       if(ShowDashboard) DrawDashboard();
       return;
      }
 
-   // Signal logic only on a freshly closed bar
-   static datetime lastBar = 0;
+   // Signal logic once per bar, on closed bars only. g_lastBar is seeded in OnInit (or on the
+   // first tick if history was not ready), so the attach tick never trades mid-bar, and it only
+   // advances once the bar is fully handled, so a failed read, close or order retries next tick.
    datetime curBar = (datetime)SeriesInfoInteger(_Symbol, SignalTF, SERIES_LASTBAR_DATE);
-   if(curBar == lastBar)
+   if(g_lastBar == 0)
+      g_lastBar = curBar;
+   if(curBar != g_lastBar && atrOk && ProcessSignalBar(atrCur))
      {
-      if(ShowDashboard) DrawDashboard();
-      return;
-     }
-   lastBar = curBar;
-
-   double fastCur, fastPrev, slowCur, slowPrev;
-   if(!ReadBuf(fastHandle, 0, fastCur, fastPrev)) return;
-   if(!ReadBuf(slowHandle, 0, slowCur, slowPrev)) return;
-   if(!atrOk) return;
-
-   bool crossUp   = (fastPrev <= slowPrev) && (fastCur > slowCur);
-   bool crossDown = (fastPrev >= slowPrev) && (fastCur < slowCur);
-
-   if(HasOpenPosition())
-     {
-      if(ExitOnOppositeCross)
-        {
-         long type = PositionGetInteger(POSITION_TYPE);
-         if((type == POSITION_TYPE_BUY && crossDown) ||
-            (type == POSITION_TYPE_SELL && crossUp))
-           {
-            trade.PositionClose(_Symbol);
-            g_lastStatus = "Closed (opposite cross)";
-           }
-        }
-      if(ShowDashboard) DrawDashboard();
-      return;
-     }
-
-   if(!crossUp && !crossDown)
-     {
-      g_lastStatus = "No signal";
-      if(ShowDashboard) DrawDashboard();
-      return;
-     }
-
-   // Gate: session
-   if(!InSession())
-     {
-      g_lastStatus = "Signal blocked: session";
-      if(ShowDashboard) DrawDashboard();
-      return;
-     }
-
-   // Gate: per-day trade cap
-   if(MaxTradesPerDay > 0 && g_tradesToday >= MaxTradesPerDay)
-     {
-      g_lastStatus = "Signal blocked: daily cap";
-      if(ShowDashboard) DrawDashboard();
-      return;
-     }
-
-   bool wantLong = crossUp;
-
-   // Gate: entry filters
-   string reason;
-   if(!FiltersAllowEntry(wantLong, reason))
-     {
-      g_lastStatus = "Blocked: " + reason;
-      if(ShowDashboard) DrawDashboard();
-      return;
-     }
-
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double slDist = SL_ATR * atrCur;
-   double tpDist = TP_ATR * atrCur;
-   double lots   = ComputeLots(slDist);
-   if(lots <= 0.0)
-     {
-      g_lastStatus = "Lot size = 0";
-      if(ShowDashboard) DrawDashboard();
-      return;
-     }
-
-   bool sent = false;
-   if(wantLong)
-     {
-      double sl = NormalizeDouble(bid - slDist, _Digits);
-      double tp = NormalizeDouble(bid + tpDist, _Digits);
-      sent = trade.Buy(lots, _Symbol, ask, sl, tp, "Viprasol MA cross long");
-     }
-   else // crossDown
-     {
-      double sl = NormalizeDouble(ask + slDist, _Digits);
-      double tp = NormalizeDouble(ask - tpDist, _Digits);
-      sent = trade.Sell(lots, _Symbol, bid, sl, tp, "Viprasol MA cross short");
-     }
-
-   if(sent)
-     {
-      g_tradesToday++;
-      g_lastStatus = StringFormat("Opened %s %.2f lots", (wantLong ? "LONG" : "SHORT"), lots);
-     }
-   else
-     {
-      g_lastStatus = StringFormat("Order failed (%d)", trade.ResultRetcode());
+      g_lastBar      = curBar;
+      g_sendFailures = 0;
      }
 
    if(ShowDashboard) DrawDashboard();
